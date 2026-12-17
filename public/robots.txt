@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://gamerz-cyber-chat.onrender.com/sitemap.xml
+Sitemap: https://gamerz-cyber-chat-1.onrender.com/sitemap.xml
