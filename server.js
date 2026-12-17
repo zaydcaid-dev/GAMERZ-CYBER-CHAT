@@ -7,6 +7,7 @@ const Database = require('better-sqlite3');
 
 const PORT = process.env.PORT || 3000;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'chat.db');
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
 
 /* ---------- Base de données ---------- */
 const db = new Database(DB_PATH);
@@ -36,10 +37,90 @@ const q = {
   delRoomMsgs: db.prepare('DELETE FROM messages WHERE room = ?')
 };
 
+/* ---------- Journal des connexions (en mémoire, effacé au redémarrage) ---------- */
+const connLog = [];
+const MAX_LOG = 300;
+
+function parseUA(ua) {
+  let device = 'PC';
+  if (/iPad|Tablet|Android(?!.*Mobile)/i.test(ua)) device = 'Tablette';
+  else if (/iPhone|iPod|Android|Mobile/i.test(ua)) device = 'Téléphone';
+
+  let os = 'Inconnu';
+  let model = '';
+  let m;
+  if ((m = ua.match(/iPhone OS (\d+)/))) os = 'iOS ' + m[1];
+  else if (/iPad/.test(ua) && (m = ua.match(/CPU OS (\d+)/))) os = 'iPadOS ' + m[1];
+  else if ((m = ua.match(/Android ([\d.]+)/))) {
+    os = 'Android ' + m[1];
+    const mm = ua.match(/Android [\d.]+; ([^;)]+)/);
+    if (mm) {
+      const name = mm[1].trim();
+      if (name && name !== 'K' && !/^Linux/.test(name)) model = name;
+    }
+  }
+  else if (/Windows/.test(ua)) os = 'Windows';
+  else if (/Mac OS X/.test(ua)) os = 'macOS';
+  else if (/CrOS/.test(ua)) os = 'ChromeOS';
+  else if (/Linux/.test(ua)) os = 'Linux';
+
+  let browser = 'Inconnu';
+  if (/EdgA?\/|Edg\//.test(ua)) browser = 'Edge';
+  else if (/OPR\/|Opera/.test(ua)) browser = 'Opera';
+  else if (/Firefox\/|FxiOS/.test(ua)) browser = 'Firefox';
+  else if (/CriOS|Chrome\//.test(ua)) browser = 'Chrome';
+  else if (/Safari\//.test(ua)) browser = 'Safari';
+
+  return { device, os, model, browser };
+}
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 /* ---------- Serveur HTTP ---------- */
 const app = express();
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/health', (req, res) => res.send('ok'));
+
+/* Page privée : /admin?key=TA_CLE (désactivée si ADMIN_KEY n'est pas définie) */
+app.get('/admin', (req, res) => {
+  res.set('X-Robots-Tag', 'noindex, nofollow');
+  res.set('Cache-Control', 'no-store');
+  const key = Buffer.from(String(req.query.key || ''));
+  const good = Buffer.from(ADMIN_KEY);
+  if (!ADMIN_KEY || key.length !== good.length || !crypto.timingSafeEqual(key, good)) {
+    return res.status(404).send('Not found');
+  }
+  const rows = connLog.slice().reverse().map(e => {
+    const when = new Date(e.t).toLocaleString('fr-FR', { timeZone: 'Europe/Paris' });
+    const dev = e.device + (e.model ? ' (' + e.model + ')' : '');
+    return '<tr>' +
+      '<td>' + esc(when) + '</td>' +
+      '<td><a href="https://ipinfo.io/' + esc(e.ip) + '" target="_blank" rel="noopener noreferrer">' + esc(e.ip) + '</a></td>' +
+      '<td>' + esc(dev) + '</td>' +
+      '<td>' + esc(e.os) + '</td>' +
+      '<td>' + esc(e.browser) + '</td>' +
+      '<td>' + esc(e.room || '-') + '</td>' +
+      '<td>' + esc(e.pseudo || '-') + '</td>' +
+      '<td>' + (e.online ? '🟢' : '⚪') + '</td>' +
+      '</tr>';
+  }).join('');
+  res.send('<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<meta name="robots" content="noindex, nofollow"><title>Admin</title>' +
+    '<style>body{margin:0;padding:14px;background:#05050f;color:#e8faff;font-family:system-ui,sans-serif}' +
+    'h1{font-size:18px;color:#00fff0}p{color:#7f8fb0;font-size:13px}' +
+    '.w{overflow-x:auto}table{border-collapse:collapse;font-size:13px;white-space:nowrap}' +
+    'th,td{padding:7px 10px;border-bottom:1px solid #1d2a4a;text-align:left}th{color:#00b3ff}' +
+    'a{color:#b026ff}</style></head><body>' +
+    '<h1>Dernières connexions (' + connLog.length + ')</h1>' +
+    '<p>Touche une IP pour voir sa ville approximative. Les données sont effacées au redémarrage du serveur.</p>' +
+    '<div class="w"><table><tr><th>Heure</th><th>IP</th><th>Appareil</th><th>Système</th><th>Navigateur</th><th>Salon</th><th>Pseudo</th><th>En ligne</th></tr>' +
+    rows + '</table></div></body></html>');
+});
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, maxPayload: 1000000 });
@@ -129,6 +210,12 @@ function joinRoom(ws, code, pseudo) {
   ws.pseudo = pseudo;
   set.add(ws);
 
+  if (ws.entry) {
+    ws.entry.room = code;
+    ws.entry.pseudo = pseudo;
+  }
+  console.log('Salon', code, '| pseudo:', pseudo, '| ip:', ws.ip, '|', ws.info ? ws.info.device + ', ' + ws.info.os + ', ' + ws.info.browser : '');
+
   const history = q.history.all(code).reverse();
   send(ws, { type: 'joined', code, history, you: ws.id });
   broadcast(code, { type: 'system', text: pseudo + ' a rejoint le salon.' });
@@ -144,6 +231,14 @@ wss.on('connection', (ws, req) => {
     return ws.close();
   }
   ipCount.set(ip, n);
+
+  const ua = String(req.headers['user-agent'] || '').slice(0, 400);
+  ws.ip = ip;
+  ws.info = parseUA(ua);
+  ws.entry = Object.assign({ t: Date.now(), ip, room: null, pseudo: null, online: true }, ws.info);
+  connLog.push(ws.entry);
+  if (connLog.length > MAX_LOG) connLog.shift();
+  console.log('Connexion', ip, '|', ws.info.device + (ws.info.model ? ' ' + ws.info.model : '') + ', ' + ws.info.os + ', ' + ws.info.browser);
 
   ws.id = crypto.randomBytes(6).toString('hex');
   ws.isAlive = true;
@@ -265,6 +360,7 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     leave(ws);
+    if (ws.entry) ws.entry.online = false;
     const left = (ipCount.get(ip) || 1) - 1;
     if (left <= 0) ipCount.delete(ip); else ipCount.set(ip, left);
   });
